@@ -176,6 +176,12 @@ class TesteConversao(unittest.TestCase):
         resultado = converter(criar_tabela(self.linha_base), imagem_padrao="http://inseguro/img.png")
         self.assertIn("HTTPS", resultado.erros[0])
 
+    def test_link_opcional(self):
+        dados = converter(criar_tabela(self.linha_base), url_padrao="").requisicoes[0]["data"]
+        self.assertEqual(dados["link"], "")
+        resultado = converter(criar_tabela(self.linha_base), url_padrao="ftp://site")
+        self.assertIn("HTTP(S)", resultado.erros[0])
+
     def test_marca_ausente(self):
         resultado = converter(criar_tabela(self.linha_base), marca_padrao="")
         self.assertEqual(resultado.requisicoes, [])
