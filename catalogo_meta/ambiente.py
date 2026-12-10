@@ -16,6 +16,7 @@ class Configuracao:
     catalogo_id: str
     imagem_padrao: str
     url_padrao: str
+    marca_padrao: str
 
 
 def interpretar_env(texto: str) -> dict[str, str]:
@@ -60,4 +61,5 @@ def ler_configuracao(exigir_credenciais: bool) -> Configuracao:
         catalogo_id=ler_variavel("META_CATALOG_ID"),
         imagem_padrao=ler_variavel("DEFAULT_IMAGE_URL"),
         url_padrao=ler_variavel("DEFAULT_PRODUCT_URL"),
+        marca_padrao=ler_variavel("DEFAULT_BRAND"),
     )

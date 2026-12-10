@@ -28,6 +28,7 @@ def criar_opcoes(**alteracoes) -> OpcoesItens:
         "nota_descricao": "Nota final.",
         "imagem_padrao": "https://exemplo.com/imagem.png",
         "url_padrao": "https://exemplo.com",
+        "marca_padrao": "Marca Teste",
         "ignorar": frozenset(),
     }
     base.update(alteracoes)
@@ -107,18 +108,20 @@ class TesteConversao(unittest.TestCase):
         resultado = converter(criar_tabela(self.linha_base))
         self.assertEqual(resultado.erros, [])
         requisicao = resultado.requisicoes[0]
+        self.assertEqual(set(requisicao), {"method", "data"})
         self.assertEqual(requisicao["method"], "UPDATE")
-        self.assertEqual(requisicao["retailer_id"], "REVISAO-TECNICA")
         self.assertEqual(
             requisicao["data"],
             {
-                "name": "Revisão Técnica",
+                "id": "REVISAO-TECNICA",
+                "title": "Revisão Técnica",
                 "description": "Inspeção completa.\n\nNota final.",
                 "availability": "in stock",
                 "condition": "new",
                 "price": "0.00 BRL",
-                "url": "https://exemplo.com",
-                "image_url": "https://exemplo.com/imagem.png",
+                "link": "https://exemplo.com",
+                "image": [{"url": "https://exemplo.com/imagem.png"}],
+                "brand": "Marca Teste",
                 "product_type": "Segurança",
             },
         )
@@ -144,7 +147,7 @@ class TesteConversao(unittest.TestCase):
         terceiro = {**self.linha_base, "Produto": "Backup"}
         resultado = converter(criar_tabela(self.linha_base, outro, terceiro), ignorar=frozenset({"revisao tecnica", "PINTURA geral"}))
         self.assertEqual(resultado.ignorados, ["REVISAO-TECNICA", "PINTURA-GERAL"])
-        self.assertEqual([r["retailer_id"] for r in resultado.requisicoes], ["BACKUP"])
+        self.assertEqual([r["data"]["id"] for r in resultado.requisicoes], ["BACKUP"])
 
     def test_id_repetido_e_nome_vazio(self):
         repetido = {**self.linha_base, "Produto": "revisao tecnica!"}
@@ -156,26 +159,32 @@ class TesteConversao(unittest.TestCase):
         self.assertIn("nome vazio", resultado.erros[1])
 
     def test_colunas_opcionais_da_planilha(self):
-        cabecalhos = ["codigo", "nome", "imagem", "link"]
-        linha = {"codigo": "sku 01", "nome": "Item", "imagem": "https://cdn/x.jpg", "link": "http://site/item"}
+        cabecalhos = ["codigo", "nome", "imagem", "link", "marca"]
+        linha = {"codigo": "sku 01", "nome": "Item", "imagem": "https://cdn/x.jpg", "link": "http://site/item", "marca": "Marca Propria"}
         resultado = converter(criar_tabela(linha, cabecalhos=cabecalhos), prefixo_id="cli")
         requisicao = resultado.requisicoes[0]
-        self.assertEqual(requisicao["retailer_id"], "CLI-SKU-01")
-        self.assertEqual(requisicao["data"]["image_url"], "https://cdn/x.jpg")
-        self.assertEqual(requisicao["data"]["url"], "http://site/item")
+        self.assertEqual(requisicao["data"]["id"], "CLI-SKU-01")
+        self.assertEqual(requisicao["data"]["image"], [{"url": "https://cdn/x.jpg"}])
+        self.assertEqual(requisicao["data"]["link"], "http://site/item")
+        self.assertEqual(requisicao["data"]["brand"], "Marca Propria")
         self.assertEqual(requisicao["data"]["description"], "Item\n\nNota final.")
         self.assertNotIn("product_type", requisicao["data"])
 
     def test_imagem_invalida_ou_ausente(self):
         resultado = converter(criar_tabela(self.linha_base), imagem_padrao="")
-        self.assertIn("image_url", resultado.erros[0])
+        self.assertIn("imagem", resultado.erros[0])
         resultado = converter(criar_tabela(self.linha_base), imagem_padrao="http://inseguro/img.png")
         self.assertIn("HTTPS", resultado.erros[0])
+
+    def test_marca_ausente(self):
+        resultado = converter(criar_tabela(self.linha_base), marca_padrao="")
+        self.assertEqual(resultado.requisicoes, [])
+        self.assertIn("brand ausente", resultado.erros[0])
 
     def test_limites_de_texto(self):
         longa = {**self.linha_base, "Produto": "N" * 300, "Descrição": "D" * 20000}
         dados = converter(criar_tabela(longa)).requisicoes[0]["data"]
-        self.assertEqual(len(dados["name"]), LIMITE_NOME)
+        self.assertEqual(len(dados["title"]), LIMITE_NOME)
         self.assertEqual(len(dados["description"]), LIMITE_DESCRICAO)
         self.assertTrue(dados["description"].endswith("Nota final."))
 

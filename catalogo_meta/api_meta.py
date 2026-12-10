@@ -24,6 +24,12 @@ class ErroApiMeta(Exception):
         self.status = status
 
 
+class ErroValidacaoLote(ErroApiMeta):
+    def __init__(self, validacao: list[dict]):
+        super().__init__("Lote recusado na validacao; nenhum item foi ingerido")
+        self.validacao = validacao
+
+
 def extrair_mensagem_erro(bruto: bytes) -> str:
     try:
         erro = json.loads(bruto.decode("utf-8"))["error"]
@@ -57,13 +63,13 @@ class ClienteMeta:
         url = f"{URL_BASE}/{self.versao_api}/{caminho}"
         return f"{url}?{urllib.parse.urlencode(parametros)}" if parametros else url
 
-    def requisitar(self, metodo: str, url: str, corpo: dict | None = None) -> dict:
+    def requisitar(self, metodo: str, url: str, formulario: dict[str, str] | None = None) -> dict:
         if not url.startswith(f"{URL_BASE}/"):
             raise ErroApiMeta(f"URL fora da Graph API recusada: {url.split('?', 1)[0]}")
-        dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+        dados = urllib.parse.urlencode(formulario).encode("utf-8") if formulario is not None else None
         cabecalhos = {"Authorization": f"Bearer {self._token}"}
         if dados is not None:
-            cabecalhos["Content-Type"] = "application/json"
+            cabecalhos["Content-Type"] = "application/x-www-form-urlencoded"
         for tentativa in range(1, self.tentativas + 1):
             requisicao = urllib.request.Request(url, data=dados, headers=cabecalhos, method=metodo)
             try:
@@ -88,16 +94,18 @@ class ClienteMeta:
             url = resposta.get("paging", {}).get("next")
         return produtos
 
-    def enviar_lote(self, requisicoes: list[dict], tipo_item: str = "PRODUCT_ITEM") -> str:
+    def enviar_lote(self, requisicoes: list[dict], tipo_item: str = "PRODUCT_ITEM") -> tuple[str, list[dict]]:
         url = self.montar_url(f"{self.catalogo_id}/items_batch")
-        resposta = self.requisitar("POST", url, {"item_type": tipo_item, "requests": requisicoes})
+        formulario = {"item_type": tipo_item, "requests": json.dumps(requisicoes, ensure_ascii=False)}
+        resposta = self.requisitar("POST", url, formulario)
+        validacao = resposta.get("validation_status") or []
         handles = resposta.get("handles") or []
         if not handles:
-            raise ErroApiMeta(f"Resposta sem handle: {resposta}")
-        return handles[0]
+            raise ErroValidacaoLote(validacao)
+        return handles[0], validacao
 
     def consultar_status(self, handle: str) -> dict:
-        url = self.montar_url(f"{self.catalogo_id}/check_batch_request_status", {"handle": handle})
+        url = self.montar_url(f"{self.catalogo_id}/check_batch_request_status", {"handle": handle, "load_ids_of_invalid_requests": "true"})
         resposta = self.requisitar("GET", url)
         dados = resposta.get("data")
         if isinstance(dados, list):

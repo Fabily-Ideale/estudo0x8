@@ -9,7 +9,8 @@ Cadastra ou atualiza (upsert) itens em lote no catálogo da Meta (WhatsApp/Faceb
    - `META_CATALOG_ID`: ID do catálogo.
    - `DEFAULT_IMAGE_URL`: imagem HTTPS (JPG/PNG, mín. 500x500) usada quando a planilha não tem coluna de imagem.
    - `DEFAULT_PRODUCT_URL`: link usado quando a planilha não tem coluna de URL.
-2. A planilha precisa de uma coluna de nome. Colunas reconhecidas automaticamente (sem diferenciar acentos/maiúsculas): `nome|servico|produto`, `descricao`, `categoria`, `imagem|image_url`, `retailer_id|codigo|sku|id`, `url|link`, `preco|preco_inicial|valor`. Veja `exemplos/servicos.csv`.
+   - `DEFAULT_BRAND`: marca (obrigatória na Meta) usada quando a planilha não tem coluna de marca.
+2. A planilha precisa de uma coluna de nome. Colunas reconhecidas automaticamente (sem diferenciar acentos/maiúsculas): `nome|servico|produto`, `descricao`, `categoria`, `imagem|image_url`, `retailer_id|codigo|sku|id`, `url|link`, `marca|brand`, `preco|preco_inicial|valor`. Veja `exemplos/servicos.csv`.
 
 ## Uso
 

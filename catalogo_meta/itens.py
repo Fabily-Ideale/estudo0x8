@@ -5,8 +5,9 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from .planilha import Tabela
 
-LIMITE_NOME = 200
-LIMITE_DESCRICAO = 9999
+LIMITE_NOME = 100
+LIMITE_DESCRICAO = 5000
+LIMITE_MARCA = 100
 LIMITE_RETAILER_ID = 100
 MODO_PRECO_ZERO = "zero"
 MODO_PRECO_PLANILHA = "planilha"
@@ -20,6 +21,7 @@ APELIDOS_COLUNAS: dict[str, tuple[str, ...]] = {
     "id": ("retailer_id", "codigo", "sku", "id"),
     "url": ("url", "link"),
     "preco": ("preco", "preco_inicial", "price", "valor"),
+    "marca": ("marca", "brand", "fabricante"),
 }
 
 
@@ -35,6 +37,7 @@ class OpcoesItens:
     nota_descricao: str
     imagem_padrao: str
     url_padrao: str
+    marca_padrao: str = ""
     ignorar: frozenset[str] = frozenset()
 
 
@@ -125,22 +128,27 @@ def validar_url(url: str, rotulo: str, somente_https: bool) -> str:
     return url
 
 
-def montar_dados(linha: dict[str, str], mapa: dict[str, str], nome: str, opcoes: OpcoesItens) -> dict[str, str]:
+def montar_dados(linha: dict[str, str], mapa: dict[str, str], retailer_id: str, nome: str, opcoes: OpcoesItens) -> dict:
     descricao = ler_campo(linha, mapa, "descricao") or nome
-    imagem = validar_url(ler_campo(linha, mapa, "imagem") or opcoes.imagem_padrao, "image_url (coluna de imagem ou DEFAULT_IMAGE_URL)", True)
-    url = validar_url(ler_campo(linha, mapa, "url") or opcoes.url_padrao, "url (coluna de url ou DEFAULT_PRODUCT_URL)", False)
+    imagem = validar_url(ler_campo(linha, mapa, "imagem") or opcoes.imagem_padrao, "imagem (coluna de imagem ou DEFAULT_IMAGE_URL)", True)
+    url = validar_url(ler_campo(linha, mapa, "url") or opcoes.url_padrao, "link (coluna de url ou DEFAULT_PRODUCT_URL)", False)
     preco = Decimal(0)
     if opcoes.modo_preco == MODO_PRECO_PLANILHA:
         preco = converter_preco(ler_campo(linha, mapa, "preco")) or Decimal(0)
-    dados = {
-        "name": nome[:LIMITE_NOME].rstrip(),
+    dados: dict = {
+        "id": retailer_id,
+        "title": nome[:LIMITE_NOME].rstrip(),
         "description": anexar_nota(descricao, opcoes.nota_descricao),
         "availability": "in stock",
         "condition": "new",
         "price": formatar_preco(preco, opcoes.moeda),
-        "url": url,
-        "image_url": imagem,
+        "link": url,
+        "image": [{"url": imagem}],
     }
+    marca = (ler_campo(linha, mapa, "marca") or opcoes.marca_padrao)[:LIMITE_MARCA].strip()
+    if not marca:
+        raise ValueError("brand ausente (coluna de marca ou DEFAULT_BRAND)")
+    dados["brand"] = marca
     categoria = ler_campo(linha, mapa, "categoria")
     if categoria:
         dados["product_type"] = categoria
@@ -163,7 +171,7 @@ def converter_tabela(tabela: Tabela, mapa: dict[str, str], opcoes: OpcoesItens) 
             if gerar_slug(nome) in chaves_ignoradas or retailer_id in chaves_ignoradas:
                 resultado.ignorados.append(retailer_id)
                 continue
-            dados = montar_dados(linha, mapa, nome, opcoes)
+            dados = montar_dados(linha, mapa, retailer_id, nome, opcoes)
         except ValueError as erro:
             resultado.erros.append(f"Linha {numero} ({nome}): {erro}")
             continue
@@ -171,7 +179,7 @@ def converter_tabela(tabela: Tabela, mapa: dict[str, str], opcoes: OpcoesItens) 
             resultado.erros.append(f"Linha {numero} ({nome}): retailer_id '{retailer_id}' repetido (linha {linhas_por_id[retailer_id]})")
             continue
         linhas_por_id[retailer_id] = numero
-        resultado.requisicoes.append({"method": "UPDATE", "retailer_id": retailer_id, "data": dados})
+        resultado.requisicoes.append({"method": "UPDATE", "data": dados})
     return resultado
 
 

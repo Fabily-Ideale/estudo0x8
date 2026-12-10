@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .ambiente import Configuracao, ErroConfiguracao, carregar_env, ler_configuracao
-from .api_meta import ClienteMeta, ErroApiMeta
+from .api_meta import ClienteMeta, ErroApiMeta, ErroValidacaoLote
 from .itens import (
     MODO_PRECO_PLANILHA,
     MODO_PRECO_ZERO,
@@ -90,6 +90,13 @@ def avisar(mensagem: str) -> None:
     print(mensagem, file=sys.stderr)
 
 
+def exibir_validacao(validacao: list[dict]) -> None:
+    for item in validacao:
+        for tipo in ("errors", "warnings"):
+            for mensagem in item.get(tipo) or []:
+                avisar(f"  {'erro' if tipo == 'errors' else 'aviso'} [{item.get('retailer_id', '?')}]: {mensagem.get('message', mensagem)}")
+
+
 def comando_enviar(argumentos: argparse.Namespace) -> int:
     usa_api = not argumentos.dry_run or argumentos.pular_existentes
     configuracao = ler_configuracao(exigir_credenciais=usa_api)
@@ -110,6 +117,7 @@ def comando_enviar(argumentos: argparse.Namespace) -> int:
         nota_descricao=argumentos.nota_descricao,
         imagem_padrao=configuracao.imagem_padrao,
         url_padrao=configuracao.url_padrao,
+        marca_padrao=configuracao.marca_padrao,
         ignorar=frozenset(ignorar),
     )
     resultado = converter_tabela(tabela, mapa, opcoes)
@@ -136,12 +144,19 @@ def comando_enviar(argumentos: argparse.Namespace) -> int:
     }
     houve_falha = False
     for indice, lote in enumerate(lotes, start=1):
-        entrada: dict = {"lote": indice, "retailer_ids": [requisicao["retailer_id"] for requisicao in lote]}
+        entrada: dict = {"lote": indice, "retailer_ids": [requisicao["data"]["id"] for requisicao in lote]}
         registro["lotes"].append(entrada)
         try:
-            handle = cliente.enviar_lote(lote, TIPO_ITEM)
-            entrada["handle"] = handle
+            handle, validacao = cliente.enviar_lote(lote, TIPO_ITEM)
+            entrada.update(handle=handle, validacao=validacao)
+            exibir_validacao(validacao)
             status = cliente.aguardar_lote(handle, argumentos.intervalo, argumentos.tempo_limite)
+        except ErroValidacaoLote as erro:
+            entrada.update(falha=str(erro), validacao=erro.validacao)
+            avisar(f"Lote {indice}/{len(lotes)}: {erro}. Lotes restantes nao enviados.")
+            exibir_validacao(erro.validacao)
+            houve_falha = True
+            break
         except ErroApiMeta as erro:
             entrada["falha"] = str(erro)
             avisar(f"Lote {indice}/{len(lotes)}: falha - {erro}. Lotes restantes nao enviados.")
@@ -150,10 +165,16 @@ def comando_enviar(argumentos: argparse.Namespace) -> int:
         entrada["status"] = status
         situacao = str(status.get("status", "desconhecido"))
         erros = status.get("errors") or []
-        houve_falha = houve_falha or bool(erros) or situacao.lower() != "finished"
-        avisar(f"Lote {indice}/{len(lotes)}: {situacao} ({len(lote)} itens, {len(erros)} erros)")
+        total_erros = int(status.get("errors_total_count") or len(erros))
+        invalidos = status.get("ids_of_invalid_requests") or []
+        houve_falha = houve_falha or total_erros > 0 or bool(invalidos) or situacao.lower() != "finished" or bool(status.get("tempo_esgotado"))
+        avisar(f"Lote {indice}/{len(lotes)}: {situacao} ({len(lote)} itens, {total_erros} erros)")
         for erro in erros:
             avisar(f"  erro: {json.dumps(erro, ensure_ascii=False)}")
+        for aviso in status.get("warnings") or []:
+            avisar(f"  aviso: {json.dumps(aviso, ensure_ascii=False)}")
+        if invalidos:
+            avisar("  ids invalidos: " + ", ".join(map(str, invalidos)))
     registro["fim"] = datetime.now().isoformat(timespec="seconds")
     avisar(f"Log: {salvar_log(argumentos.dir_logs, 'envio', registro)}")
     return 1 if houve_falha else 0

@@ -2,9 +2,10 @@ import io
 import json
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
-from catalogo_meta.api_meta import ClienteMeta, ErroApiMeta, RecusarRedirecionamento
+from catalogo_meta.api_meta import ClienteMeta, ErroApiMeta, ErroValidacaoLote, RecusarRedirecionamento
 
 
 class RespostaFalsa:
@@ -59,21 +60,25 @@ class TesteRedirecionamento(unittest.TestCase):
 
 class TesteClienteMeta(unittest.TestCase):
     def test_enviar_lote(self):
-        transporte = TransporteFalso({"handles": ["H1"]})
-        handle = criar_cliente(transporte).enviar_lote([{"method": "UPDATE", "retailer_id": "A", "data": {}}])
+        aviso = [{"retailer_id": "A", "warnings": [{"message": "campo desconhecido"}]}]
+        transporte = TransporteFalso({"handles": ["H1"], "validation_status": aviso})
+        handle, validacao = criar_cliente(transporte).enviar_lote([{"method": "UPDATE", "data": {"id": "A", "title": "Ação"}}])
         self.assertEqual(handle, "H1")
+        self.assertEqual(validacao, aviso)
         requisicao = transporte.requisicoes[0]
         self.assertEqual(requisicao.get_method(), "POST")
         self.assertEqual(requisicao.full_url, "https://graph.facebook.com/v21.0/123/items_batch")
         self.assertEqual(requisicao.get_header("Authorization"), "Bearer token-teste")
-        self.assertEqual(requisicao.get_header("Content-type"), "application/json")
-        corpo = json.loads(requisicao.data)
-        self.assertEqual(corpo["item_type"], "PRODUCT_ITEM")
-        self.assertEqual(corpo["requests"][0]["retailer_id"], "A")
+        self.assertEqual(requisicao.get_header("Content-type"), "application/x-www-form-urlencoded")
+        corpo = urllib.parse.parse_qs(requisicao.data.decode("utf-8"))
+        self.assertEqual(corpo["item_type"], ["PRODUCT_ITEM"])
+        self.assertEqual(json.loads(corpo["requests"][0]), [{"method": "UPDATE", "data": {"id": "A", "title": "Ação"}}])
 
     def test_enviar_lote_sem_handle(self):
-        with self.assertRaises(ErroApiMeta):
-            criar_cliente(TransporteFalso({})).enviar_lote([])
+        validacao = [{"retailer_id": "", "errors": [{"message": "Duplicate retailer_id"}]}]
+        with self.assertRaises(ErroValidacaoLote) as contexto:
+            criar_cliente(TransporteFalso({"validation_status": validacao})).enviar_lote([])
+        self.assertEqual(contexto.exception.validacao, validacao)
 
     def test_retentativa_em_erro_5xx(self):
         esperas = []
@@ -117,6 +122,7 @@ class TesteClienteMeta(unittest.TestCase):
         status = criar_cliente(transporte).aguardar_lote("H1", 1, 300)
         self.assertEqual(status["status"], "finished")
         self.assertIn("handle=H1", transporte.requisicoes[0].full_url)
+        self.assertIn("load_ids_of_invalid_requests=true", transporte.requisicoes[0].full_url)
 
     def test_aguardar_lote_tempo_esgotado(self):
         transporte = TransporteFalso(*[{"data": [{"status": "started"}]}] * 5)

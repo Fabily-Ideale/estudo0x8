@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from catalogo_meta import __main__ as cli
+from catalogo_meta.api_meta import ErroValidacaoLote
 
 PLANILHA_EXEMPLO = Path(__file__).resolve().parent.parent / "exemplos" / "servicos.csv"
 AMBIENTE = {
@@ -16,12 +17,14 @@ AMBIENTE = {
     "META_CATALOG_ID": "123",
     "DEFAULT_IMAGE_URL": "https://exemplo.com/imagem.png",
     "DEFAULT_PRODUCT_URL": "https://exemplo.com",
+    "DEFAULT_BRAND": "Marca Teste",
 }
 
 
 class ClienteFalso:
-    def __init__(self, produtos=None, status=None):
+    def __init__(self, produtos=None, status=None, recusa=None):
         self.produtos = produtos or []
+        self.recusa = recusa
         self.status = status or {"status": "finished", "errors": []}
         self.lotes = []
 
@@ -30,7 +33,9 @@ class ClienteFalso:
 
     def enviar_lote(self, requisicoes, tipo_item):
         self.lotes.append(requisicoes)
-        return f"H{len(self.lotes)}"
+        if self.recusa is not None:
+            raise ErroValidacaoLote(self.recusa)
+        return f"H{len(self.lotes)}", []
 
     def aguardar_lote(self, handle, intervalo, tempo_limite):
         return self.status
@@ -69,12 +74,12 @@ class TesteCli(unittest.TestCase):
     def test_env_apos_subcomando(self):
         with tempfile.TemporaryDirectory() as diretorio:
             arquivo_env = Path(diretorio) / "cliente.env"
-            arquivo_env.write_text("DEFAULT_IMAGE_URL=https://cliente/img.png\nDEFAULT_PRODUCT_URL=https://cliente\n", encoding="utf-8")
+            arquivo_env.write_text("DEFAULT_IMAGE_URL=https://cliente/img.png\nDEFAULT_PRODUCT_URL=https://cliente\nDEFAULT_BRAND=Cliente\n", encoding="utf-8")
             saida = io.StringIO()
             with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(saida), contextlib.redirect_stderr(io.StringIO()):
                 codigo = cli.main(["enviar", str(PLANILHA_EXEMPLO), "--dry-run", "--env", str(arquivo_env)])
         self.assertEqual(codigo, 0)
-        self.assertEqual(json.loads(saida.getvalue())[0]["requests"][0]["data"]["url"], "https://cliente")
+        self.assertEqual(json.loads(saida.getvalue())[0]["requests"][0]["data"]["link"], "https://cliente")
 
     def test_envio_real_exige_credenciais(self):
         codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO)], {})
@@ -86,11 +91,28 @@ class TesteCli(unittest.TestCase):
         with mock.patch.object(cli, "criar_cliente", return_value=cliente):
             codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--pular-existentes", "--dir-logs", str(self.logs)])
         self.assertEqual(codigo, 0, erros)
-        self.assertEqual([r["retailer_id"] for r in cliente.lotes[0]], ["CONSULTORIA-INICIAL", "INSTALACAO-PADRAO"])
+        self.assertEqual([r["data"]["id"] for r in cliente.lotes[0]], ["CONSULTORIA-INICIAL", "INSTALACAO-PADRAO"])
         registro = json.loads(next(self.logs.glob("envio_*.json")).read_text(encoding="utf-8"))
         self.assertEqual(registro["ignorados"], ["SUPORTE-MENSAL"])
         self.assertEqual(registro["lotes"][0]["handle"], "H1")
         self.assertNotIn("token-teste", json.dumps(registro))
+
+    def test_lote_recusado_na_validacao(self):
+        cliente = ClienteFalso(recusa=[{"retailer_id": "CONSULTORIA-INICIAL", "errors": [{"message": "campo obrigatorio"}]}])
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 1)
+        self.assertIn("[CONSULTORIA-INICIAL]: campo obrigatorio", erros)
+        registro = json.loads(next(self.logs.glob("envio_*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(registro["lotes"][0]["validacao"][0]["retailer_id"], "CONSULTORIA-INICIAL")
+
+    def test_status_com_contagem_de_erros(self):
+        cliente = ClienteFalso(status={"status": "finished", "errors_total_count": 2, "ids_of_invalid_requests": ["SUPORTE-MENSAL"]})
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 1)
+        self.assertIn("2 erros", erros)
+        self.assertIn("ids invalidos: SUPORTE-MENSAL", erros)
 
     def test_envio_com_erros_no_lote(self):
         cliente = ClienteFalso(status={"status": "finished", "errors": [{"id": "A", "message": "invalid"}]})
