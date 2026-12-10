@@ -131,7 +131,9 @@ def validar_url(url: str, rotulo: str, somente_https: bool) -> str:
 def montar_dados(linha: dict[str, str], mapa: dict[str, str], retailer_id: str, nome: str, opcoes: OpcoesItens) -> dict:
     descricao = ler_campo(linha, mapa, "descricao") or nome
     imagem = validar_url(ler_campo(linha, mapa, "imagem") or opcoes.imagem_padrao, "imagem (coluna de imagem ou DEFAULT_IMAGE_URL)", True)
-    url = validar_url(ler_campo(linha, mapa, "url") or opcoes.url_padrao, "link (coluna de url ou DEFAULT_PRODUCT_URL)", False)
+    url = ler_campo(linha, mapa, "url") or opcoes.url_padrao
+    if url:
+        validar_url(url, "link (coluna de url ou DEFAULT_PRODUCT_URL)", False)
     preco = Decimal(0)
     if opcoes.modo_preco == MODO_PRECO_PLANILHA:
         preco = converter_preco(ler_campo(linha, mapa, "preco")) or Decimal(0)

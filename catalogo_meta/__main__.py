@@ -15,6 +15,7 @@ from .itens import (
     OpcoesItens,
     converter_tabela,
     dividir_em_lotes,
+    gerar_slug,
     resolver_colunas,
 )
 from .planilha import ErroPlanilha, ler_planilha
@@ -54,21 +55,27 @@ def criar_parser() -> argparse.ArgumentParser:
     parser.add_argument("--env", type=Path, default=Path(".env"), help=ajuda_env)
     subcomandos = parser.add_subparsers(dest="comando", required=True)
 
-    enviar = subcomandos.add_parser("enviar", parents=[opcoes_comuns], help="cria ou atualiza itens (upsert) a partir de uma planilha")
+    opcoes_lote = argparse.ArgumentParser(add_help=False)
+    opcoes_lote.add_argument("--lote", type=interpretar_tamanho_lote, default=50, help="itens por requisicao (padrao: 50)")
+    opcoes_lote.add_argument("--intervalo", type=float, default=5.0, help="segundos entre consultas de status")
+    opcoes_lote.add_argument("--tempo-limite", type=float, default=300.0, help="segundos maximos aguardando cada lote")
+    opcoes_lote.add_argument("--dir-logs", type=Path, default=Path("logs"))
+
+    enviar = subcomandos.add_parser("enviar", parents=[opcoes_comuns, opcoes_lote], help="cria ou atualiza itens (upsert) a partir de uma planilha")
     enviar.add_argument("planilha", type=Path, help="arquivo .csv ou .xlsx")
     enviar.add_argument("--dry-run", action="store_true", help="apenas imprime o JSON que seria enviado")
     enviar.add_argument("--aba", help="aba do .xlsx (padrao: primeira)")
-    enviar.add_argument("--coluna", action="append", type=interpretar_coluna, default=[], metavar="CAMPO=CABECALHO", help="mapeia campo (nome, descricao, categoria, imagem, id, url, preco) para um cabecalho")
+    enviar.add_argument("--coluna", action="append", type=interpretar_coluna, default=[], metavar="CAMPO=CABECALHO", help="mapeia campo (nome, descricao, categoria, imagem, id, url, marca, preco) para um cabecalho")
     enviar.add_argument("--preco", choices=(MODO_PRECO_ZERO, MODO_PRECO_PLANILHA), default=MODO_PRECO_ZERO, help="zero: todos os itens com 0.00; planilha: usa a coluna de preco")
     enviar.add_argument("--moeda", type=interpretar_moeda, default="BRL")
     enviar.add_argument("--prefixo-id", default="", help="prefixo dos retailer_id gerados")
     enviar.add_argument("--nota-descricao", default=NOTA_PADRAO, help="texto anexado ao fim de cada descricao ('' desativa)")
-    enviar.add_argument("--ignorar", action="append", default=[], metavar="NOME_OU_ID", help="pula o item com este nome ou retailer_id")
+    enviar.add_argument("--ignorar", action="append", default=[], metavar="NOME_OU_ID", help="nao envia nem remove o item com este nome ou retailer_id")
     enviar.add_argument("--pular-existentes", action="store_true", help="pula itens cujo nome ou retailer_id ja existe no catalogo")
-    enviar.add_argument("--lote", type=interpretar_tamanho_lote, default=50, help="itens por requisicao (padrao: 50)")
-    enviar.add_argument("--intervalo", type=float, default=5.0, help="segundos entre consultas de status")
-    enviar.add_argument("--tempo-limite", type=float, default=300.0, help="segundos maximos aguardando cada lote")
-    enviar.add_argument("--dir-logs", type=Path, default=Path("logs"))
+    enviar.add_argument("--remover-ausentes", action="store_true", help="apos envio sem falhas, exclui do catalogo os itens que nao estao na planilha")
+
+    excluir = subcomandos.add_parser("excluir", parents=[opcoes_comuns, opcoes_lote], help="exclui itens do catalogo pelo retailer_id")
+    excluir.add_argument("retailer_ids", nargs="+", metavar="RETAILER_ID")
 
     auditar = subcomandos.add_parser("auditar", parents=[opcoes_comuns], help="lista os itens do catalogo com status de revisao")
     auditar.add_argument("--dir-logs", type=Path, default=Path("logs"))
@@ -97,17 +104,68 @@ def exibir_validacao(validacao: list[dict]) -> None:
                 avisar(f"  {'erro' if tipo == 'errors' else 'aviso'} [{item.get('retailer_id', '?')}]: {mensagem.get('message', mensagem)}")
 
 
+def exibir_avisos_agrupados(avisos: list[dict], limite_ids: int = 5) -> None:
+    ids_por_mensagem: dict[str, list[str]] = {}
+    for aviso in avisos:
+        ids_por_mensagem.setdefault(str(aviso.get("message", aviso)), []).append(str(aviso.get("id", "?")))
+    for mensagem, ids in ids_por_mensagem.items():
+        sufixo = f" [{', '.join(ids)}]" if len(ids) <= limite_ids else ""
+        avisar(f"  aviso ({len(ids)}x): {mensagem}{sufixo}")
+
+
+def processar_lotes(cliente: ClienteMeta, lotes: list[list[dict]], argumentos: argparse.Namespace, entradas: list[dict], rotulo: str) -> bool:
+    houve_falha = False
+    for indice, lote in enumerate(lotes, start=1):
+        cabecalho = f"{rotulo} {indice}/{len(lotes)}"
+        entrada: dict = {"lote": indice, "retailer_ids": [requisicao["data"]["id"] for requisicao in lote]}
+        entradas.append(entrada)
+        try:
+            handle, validacao = cliente.enviar_lote(lote, TIPO_ITEM)
+            entrada.update(handle=handle, validacao=validacao)
+            exibir_validacao(validacao)
+            status = cliente.aguardar_lote(handle, argumentos.intervalo, argumentos.tempo_limite)
+        except ErroValidacaoLote as erro:
+            entrada.update(falha=str(erro), validacao=erro.validacao)
+            avisar(f"{cabecalho}: {erro}. Lotes restantes nao enviados.")
+            exibir_validacao(erro.validacao)
+            return True
+        except ErroApiMeta as erro:
+            entrada["falha"] = str(erro)
+            avisar(f"{cabecalho}: falha - {erro}. Lotes restantes nao enviados.")
+            return True
+        entrada["status"] = status
+        situacao = str(status.get("status", "desconhecido"))
+        erros = status.get("errors") or []
+        total_erros = int(status.get("errors_total_count") or len(erros))
+        invalidos = status.get("ids_of_invalid_requests") or []
+        houve_falha = houve_falha or total_erros > 0 or bool(invalidos) or situacao.lower() != "finished" or bool(status.get("tempo_esgotado"))
+        avisar(f"{cabecalho}: {situacao} ({len(lote)} itens, {total_erros} erros)")
+        for erro in erros:
+            avisar(f"  erro: {json.dumps(erro, ensure_ascii=False)}")
+        exibir_avisos_agrupados(status.get("warnings") or [])
+        if invalidos:
+            avisar("  ids invalidos: " + ", ".join(map(str, invalidos)))
+    return houve_falha
+
+
+def montar_exclusoes(retailer_ids: list[str]) -> list[dict]:
+    return [{"method": "DELETE", "data": {"id": retailer_id}} for retailer_id in retailer_ids]
+
+
 def comando_enviar(argumentos: argparse.Namespace) -> int:
-    usa_api = not argumentos.dry_run or argumentos.pular_existentes
+    usa_api = not argumentos.dry_run or argumentos.pular_existentes or argumentos.remover_ausentes
     configuracao = ler_configuracao(exigir_credenciais=usa_api)
     tabela = ler_planilha(argumentos.planilha, argumentos.aba)
     mapa = resolver_colunas(tabela.cabecalhos, dict(argumentos.coluna))
     cliente = criar_cliente(configuracao) if usa_api else None
     avisar("Colunas: " + ", ".join(f"{campo}='{cabecalho}'" for campo, cabecalho in mapa.items()))
 
+    catalogo: list[dict] = []
+    if argumentos.pular_existentes or argumentos.remover_ausentes:
+        catalogo = cliente.listar_produtos(CAMPOS_EXISTENTES)
     ignorar = set(argumentos.ignorar)
     if argumentos.pular_existentes:
-        for produto in cliente.listar_produtos(CAMPOS_EXISTENTES):
+        for produto in catalogo:
             ignorar.update(valor for valor in (produto.get("retailer_id"), produto.get("name")) if valor)
 
     opcoes = OpcoesItens(
@@ -129,6 +187,18 @@ def comando_enviar(argumentos: argparse.Namespace) -> int:
             avisar(f"  erro: {erro}")
         avisar("Nenhum item enviado. Corrija a planilha e tente novamente.")
         return 1
+    if not configuracao.url_padrao and "url" not in mapa:
+        avisar("Aviso: sem DEFAULT_PRODUCT_URL nem coluna de url; itens enviados sem link (link existente sera removido).")
+
+    ids_planilha = {requisicao["data"]["id"] for requisicao in resultado.requisicoes} | set(resultado.ignorados)
+    chaves_preservadas = {gerar_slug(valor) for valor in argumentos.ignorar}
+    ausentes = [
+        produto
+        for produto in catalogo
+        if argumentos.remover_ausentes and produto.get("retailer_id") not in ids_planilha and gerar_slug(produto.get("retailer_id", "")) not in chaves_preservadas
+    ]
+    for produto in ausentes:
+        avisar(f"  {'remover' if argumentos.dry_run else 'a remover'}: {produto.get('retailer_id')} | {produto.get('name', '')}")
 
     lotes = dividir_em_lotes(resultado.requisicoes, argumentos.lote)
     if argumentos.dry_run:
@@ -141,42 +211,26 @@ def comando_enviar(argumentos: argparse.Namespace) -> int:
         "modo_preco": argumentos.preco,
         "ignorados": resultado.ignorados,
         "lotes": [],
+        "exclusoes": [],
     }
-    houve_falha = False
-    for indice, lote in enumerate(lotes, start=1):
-        entrada: dict = {"lote": indice, "retailer_ids": [requisicao["data"]["id"] for requisicao in lote]}
-        registro["lotes"].append(entrada)
-        try:
-            handle, validacao = cliente.enviar_lote(lote, TIPO_ITEM)
-            entrada.update(handle=handle, validacao=validacao)
-            exibir_validacao(validacao)
-            status = cliente.aguardar_lote(handle, argumentos.intervalo, argumentos.tempo_limite)
-        except ErroValidacaoLote as erro:
-            entrada.update(falha=str(erro), validacao=erro.validacao)
-            avisar(f"Lote {indice}/{len(lotes)}: {erro}. Lotes restantes nao enviados.")
-            exibir_validacao(erro.validacao)
-            houve_falha = True
-            break
-        except ErroApiMeta as erro:
-            entrada["falha"] = str(erro)
-            avisar(f"Lote {indice}/{len(lotes)}: falha - {erro}. Lotes restantes nao enviados.")
-            houve_falha = True
-            break
-        entrada["status"] = status
-        situacao = str(status.get("status", "desconhecido"))
-        erros = status.get("errors") or []
-        total_erros = int(status.get("errors_total_count") or len(erros))
-        invalidos = status.get("ids_of_invalid_requests") or []
-        houve_falha = houve_falha or total_erros > 0 or bool(invalidos) or situacao.lower() != "finished" or bool(status.get("tempo_esgotado"))
-        avisar(f"Lote {indice}/{len(lotes)}: {situacao} ({len(lote)} itens, {total_erros} erros)")
-        for erro in erros:
-            avisar(f"  erro: {json.dumps(erro, ensure_ascii=False)}")
-        for aviso in status.get("warnings") or []:
-            avisar(f"  aviso: {json.dumps(aviso, ensure_ascii=False)}")
-        if invalidos:
-            avisar("  ids invalidos: " + ", ".join(map(str, invalidos)))
+    houve_falha = processar_lotes(cliente, lotes, argumentos, registro["lotes"], "Lote")
+    if ausentes and houve_falha:
+        avisar("Exclusao de itens ausentes cancelada: o envio teve falhas.")
+    elif ausentes:
+        exclusoes = dividir_em_lotes(montar_exclusoes([produto["retailer_id"] for produto in ausentes]), argumentos.lote)
+        houve_falha = processar_lotes(cliente, exclusoes, argumentos, registro["exclusoes"], "Exclusao")
     registro["fim"] = datetime.now().isoformat(timespec="seconds")
     avisar(f"Log: {salvar_log(argumentos.dir_logs, 'envio', registro)}")
+    return 1 if houve_falha else 0
+
+
+def comando_excluir(argumentos: argparse.Namespace) -> int:
+    cliente = criar_cliente(ler_configuracao(exigir_credenciais=True))
+    retailer_ids = list(dict.fromkeys(argumentos.retailer_ids))
+    registro: dict = {"inicio": datetime.now().isoformat(timespec="seconds"), "exclusoes": []}
+    houve_falha = processar_lotes(cliente, dividir_em_lotes(montar_exclusoes(retailer_ids), argumentos.lote), argumentos, registro["exclusoes"], "Exclusao")
+    registro["fim"] = datetime.now().isoformat(timespec="seconds")
+    avisar(f"Log: {salvar_log(argumentos.dir_logs, 'exclusao', registro)}")
     return 1 if houve_falha else 0
 
 
@@ -191,7 +245,7 @@ def comando_auditar(argumentos: argparse.Namespace) -> int:
     return 0
 
 
-COMANDOS = {"enviar": comando_enviar, "auditar": comando_auditar}
+COMANDOS = {"enviar": comando_enviar, "excluir": comando_excluir, "auditar": comando_auditar}
 
 
 def main(argv: list[str] | None = None) -> int:

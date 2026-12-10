@@ -121,6 +121,62 @@ class TesteCli(unittest.TestCase):
         self.assertEqual(codigo, 1)
         self.assertIn("invalid", erros)
 
+    def test_remover_ausentes_dry_run(self):
+        catalogo = [{"retailer_id": "SUPORTE-MENSAL", "name": "Suporte mensal"}, {"retailer_id": "ANTIGO", "name": "Antigo"}]
+        cliente = ClienteFalso(produtos=catalogo)
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, saida, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--dry-run", "--remover-ausentes"])
+        self.assertEqual(codigo, 0)
+        self.assertIn("remover: ANTIGO | Antigo", erros)
+        self.assertNotIn("SUPORTE-MENSAL |", erros)
+        self.assertEqual(cliente.lotes, [])
+        self.assertEqual(len(json.loads(saida)[0]["requests"]), 3)
+
+    def test_remover_ausentes_respeita_ignorar(self):
+        catalogo = [{"retailer_id": "ANTIGO", "name": "Antigo"}, {"retailer_id": "manual01", "name": "Manual"}]
+        cliente = ClienteFalso(produtos=catalogo)
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--remover-ausentes", "--ignorar", "MANUAL01", "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 0, erros)
+        self.assertEqual(len(cliente.lotes), 2)
+        self.assertEqual(cliente.lotes[1], [{"method": "DELETE", "data": {"id": "ANTIGO"}}])
+        registro = json.loads(next(self.logs.glob("envio_*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(registro["exclusoes"][0]["retailer_ids"], ["ANTIGO"])
+
+    def test_remover_ausentes_cancelado_quando_envio_falha(self):
+        cliente = ClienteFalso(produtos=[{"retailer_id": "ANTIGO"}], status={"status": "finished", "errors_total_count": 1})
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--remover-ausentes", "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 1)
+        self.assertEqual(len(cliente.lotes), 1)
+        self.assertIn("Exclusao de itens ausentes cancelada", erros)
+
+    def test_avisos_agrupados(self):
+        avisos = [{"id": f"I{indice}", "message": "sem link"} for indice in range(7)] + [{"id": "X", "message": "outro"}]
+        cliente = ClienteFalso(status={"status": "finished", "warnings": avisos})
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 0, erros)
+        self.assertIn("aviso (7x): sem link\n", erros)
+        self.assertIn("aviso (1x): outro [X]", erros)
+        registro = json.loads(next(self.logs.glob("envio_*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(len(registro["lotes"][0]["status"]["warnings"]), 8)
+
+    def test_excluir(self):
+        cliente = ClienteFalso()
+        with mock.patch.object(cli, "criar_cliente", return_value=cliente):
+            codigo, _, erros = executar(["excluir", "A", "B", "A", "--dir-logs", str(self.logs)])
+        self.assertEqual(codigo, 0, erros)
+        self.assertEqual(cliente.lotes, [[{"method": "DELETE", "data": {"id": "A"}}, {"method": "DELETE", "data": {"id": "B"}}]])
+        self.assertTrue(next(self.logs.glob("exclusao_*.json")))
+
+    def test_envio_sem_link(self):
+        ambiente = {**AMBIENTE, "DEFAULT_PRODUCT_URL": ""}
+        codigo, saida, erros = executar(["enviar", str(PLANILHA_EXEMPLO), "--dry-run"], ambiente)
+        self.assertEqual(codigo, 0)
+        self.assertEqual({r["data"]["link"] for r in json.loads(saida)[0]["requests"]}, {""})
+        self.assertIn("itens enviados sem link", erros)
+
     def test_auditar(self):
         cliente = ClienteFalso(produtos=[{"retailer_id": "A", "name": "Item", "review_status": "rejected"}])
         with mock.patch.object(cli, "criar_cliente", return_value=cliente):
